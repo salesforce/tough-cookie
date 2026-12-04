@@ -35,6 +35,16 @@ function hostNoBrackets(host: string): string {
   return host
 }
 
+// Avoids `/\.+$/`, which backtracks quadratically on a long run of dots
+// that is followed by another character.
+function trimTrailingDots(host: string): string {
+  let end = host.length
+  while (end > 0 && host[end - 1] === '.') {
+    end--
+  }
+  return host.slice(0, end)
+}
+
 /**
  * Determines if a URL string represents a potentially trustworthy origin.
  *
@@ -67,7 +77,7 @@ export function isPotentiallyTrustworthy(
   }
 
   const scheme = url.protocol.replace(':', '').toLowerCase()
-  const hostname = hostNoBrackets(url.hostname).replace(/\.+$/, '')
+  const hostname = trimTrailingDots(hostNoBrackets(url.hostname))
 
   if (
     scheme === 'https' ||
