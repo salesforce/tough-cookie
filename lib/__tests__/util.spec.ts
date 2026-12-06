@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { safeToString } from '../utils.js'
+import { type Callback, createPromiseCallback, safeToString } from '../utils.js'
 
 describe('safeToString', () => {
   const recursiveArray: unknown[] = [1]
@@ -32,5 +32,40 @@ describe('safeToString', () => {
 
   it.each(testCases)('works on %s', (_label, input, output) => {
     expect(safeToString(input)).toBe(output)
+  })
+})
+
+describe('createPromiseCallback', () => {
+  it('settles from a promise returned by the invoked function', async () => {
+    const promiseCallback = createPromiseCallback<string>()
+    promiseCallback.invoke(() => Promise.resolve('value'))
+    await expect(promiseCallback.promise).resolves.toBe('value')
+  })
+
+  it('rejects from a rejected promise returned by the invoked function', async () => {
+    const promiseCallback = createPromiseCallback<string>()
+    promiseCallback.invoke(() => Promise.reject(new Error('failed')))
+    await expect(promiseCallback.promise).rejects.toThrow('failed')
+  })
+
+  it('passes the callback as the last argument', async () => {
+    const promiseCallback = createPromiseCallback<string>()
+    promiseCallback.invoke((value: string, callback: Callback<string>) => {
+      callback(null, value)
+    }, 'value')
+    await expect(promiseCallback.promise).resolves.toBe('value')
+  })
+
+  it('only invokes the callback for the first completion', async () => {
+    const results: unknown[] = []
+    const promiseCallback = createPromiseCallback<string>((err, result) => {
+      results.push(err ?? result)
+    })
+    promiseCallback.invoke((callback: Callback<string>) => {
+      callback(null, 'callback')
+      return Promise.resolve('promise')
+    })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(results).toEqual(['callback'])
   })
 })

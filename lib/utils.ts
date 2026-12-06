@@ -69,6 +69,23 @@ export interface PromiseCallback<T> {
   callback: Callback<T> & ErrorCallback
   resolve: (value: T) => Promise<T>
   reject: (error: Error) => Promise<T>
+  /**
+   * Calls `fn` with `args` followed by `callback`. If `fn` returns a promise, it also settles
+   * `callback`, so stores that only implement the promise API work. Only the first completion
+   * counts.
+   */
+  invoke: <A extends unknown[]>(
+    fn: (...args: [...A, Callback<T> & ErrorCallback]) => unknown,
+    ...args: A
+  ) => void
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    ((typeof value === 'object' && value !== null) ||
+      typeof value === 'function') &&
+    typeof (value as { then?: unknown }).then === 'function'
+  )
 }
 
 /** Converts a callback into a utility object where either a callback or a promise can be used. */
@@ -76,6 +93,7 @@ export function createPromiseCallback<T>(cb?: Callback<T>): PromiseCallback<T> {
   let callback: Callback<T> & ErrorCallback
   let resolve: (result: T) => void
   let reject: (error: Error) => void
+  let settled = false
 
   const promise = new Promise<T>((_resolve, _reject) => {
     resolve = _resolve
@@ -84,6 +102,8 @@ export function createPromiseCallback<T>(cb?: Callback<T>): PromiseCallback<T> {
 
   if (typeof cb === 'function') {
     callback = (err: Error | null, result?: T): void => {
+      if (settled) return
+      settled = true
       try {
         if (err) cb(err)
         // If `err` is null, we know `result` must be `T`
@@ -96,6 +116,8 @@ export function createPromiseCallback<T>(cb?: Callback<T>): PromiseCallback<T> {
     }
   } else {
     callback = (err: Error | null, result?: T): void => {
+      if (settled) return
+      settled = true
       try {
         // If `err` is null, we know `result` must be `T`
         // The assertion isn't *strictly* correct, as `T` could be nullish, but, ehh, good enough...
@@ -118,6 +140,18 @@ export function createPromiseCallback<T>(cb?: Callback<T>): PromiseCallback<T> {
     reject: (error: Error): Promise<T> => {
       callback(error)
       return promise
+    },
+    invoke: (fn, ...args): void => {
+      const returned = fn(...args, callback)
+      if (!isThenable(returned)) return
+      Promise.resolve(returned).then(
+        (result) => {
+          callback(null, result as T)
+        },
+        (error: unknown) => {
+          callback(error instanceof Error ? error : new Error(String(error)))
+        },
+      )
     },
   }
 }

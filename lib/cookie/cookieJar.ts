@@ -796,18 +796,30 @@ export class CookieJar {
           // preserve tie-breaker
           cookie.lastAccessed = now
           // Step 11.4 (delete cookie) is implied by just setting the new one:
-          store.updateCookie(oldCookie, cookie, next) // step 12
+          createPromiseCallback<undefined>(next).invoke(
+            store.updateCookie.bind(store),
+            oldCookie,
+            cookie,
+          ) // step 12
         }
       } else {
         if (cookie instanceof Cookie) {
           cookie.creation = cookie.lastAccessed = now
-          store.putCookie(cookie, next) // step 12
+          createPromiseCallback<undefined>(next).invoke(
+            store.putCookie.bind(store),
+            cookie,
+          ) // step 12
         }
       }
     }
 
     // TODO: Refactor to avoid using a callback
-    store.findCookie(cookie.domain, cookie.path, cookie.key, withCookie)
+    createPromiseCallback(withCookie).invoke(
+      store.findCookie.bind(store),
+      cookie.domain,
+      cookie.path,
+      cookie.key,
+    )
     return promiseCallback.promise
   }
 
@@ -1016,44 +1028,51 @@ export class CookieJar {
       // non-RFC: allow retention of expired cookies by choice
       const expiryTime = c.expiryTime()
       if (expireCheck && expiryTime != undefined && expiryTime <= now) {
-        store.removeCookie(c.domain, c.path, c.key, () => {}) // result ignored
+        // result ignored
+        createPromiseCallback<undefined>(() => {}).invoke(
+          store.removeCookie.bind(store),
+          c.domain,
+          c.path,
+          c.key,
+        )
         return false
       }
 
       return true
     }
 
-    store.findCookies(
+    const found = createPromiseCallback<Cookie[]>((err, cookies): void => {
+      if (err) {
+        cb(err)
+        return
+      }
+
+      if (cookies == null) {
+        cb(null, [])
+        return
+      }
+
+      cookies = cookies.filter(matchingCookie)
+
+      // sorting of S5.4 part 2
+      if ('sort' in options && options.sort !== false) {
+        cookies = cookies.sort(cookieCompare)
+      }
+
+      // S5.4 part 3
+      const now = new Date()
+      for (const cookie of cookies) {
+        cookie.lastAccessed = now
+      }
+      // TODO persist lastAccessed
+
+      cb(null, cookies)
+    })
+    found.invoke(
+      store.findCookies.bind(store),
       host,
       allPaths ? null : path,
       this.allowSpecialUseDomain,
-      (err, cookies): void => {
-        if (err) {
-          cb(err)
-          return
-        }
-
-        if (cookies == null) {
-          cb(null, [])
-          return
-        }
-
-        cookies = cookies.filter(matchingCookie)
-
-        // sorting of S5.4 part 2
-        if ('sort' in options && options.sort !== false) {
-          cookies = cookies.sort(cookieCompare)
-        }
-
-        // S5.4 part 3
-        const now = new Date()
-        for (const cookie of cookies) {
-          cookie.lastAccessed = now
-        }
-        // TODO persist lastAccessed
-
-        cb(null, cookies)
-      },
     )
 
     return promiseCallback.promise
@@ -1313,7 +1332,7 @@ export class CookieJar {
       )
     }
 
-    this.store.getAllCookies((err, cookies) => {
+    const allCookies = createPromiseCallback<Cookie[]>((err, cookies) => {
       if (err) {
         promiseCallback.callback(err)
         return
@@ -1336,6 +1355,7 @@ export class CookieJar {
 
       promiseCallback.callback(null, serialized)
     })
+    allCookies.invoke(this.store.getAllCookies.bind(this.store))
 
     return promiseCallback.promise
   }
@@ -1383,7 +1403,7 @@ export class CookieJar {
       const cookie = Cookie.fromJSON(json)
       if (cookie) {
         const promiseCallback = createPromiseCallback<never>()
-        this.store.putCookie(cookie, promiseCallback.callback)
+        promiseCallback.invoke(this.store.putCookie.bind(this.store), cookie)
         await promiseCallback.promise
       }
     }
@@ -1567,11 +1587,11 @@ export class CookieJar {
       typeof store.removeAllCookies === 'function' &&
       store.removeAllCookies !== Store.prototype.removeAllCookies
     ) {
-      store.removeAllCookies(cb)
+      promiseCallback.invoke(store.removeAllCookies.bind(store))
       return promiseCallback.promise
     }
 
-    store.getAllCookies((err, cookies): void => {
+    const allCookies = createPromiseCallback<Cookie[]>((err, cookies): void => {
       if (err) {
         cb(err)
         return
@@ -1605,14 +1625,15 @@ export class CookieJar {
       }
 
       cookies.forEach((cookie) => {
-        store.removeCookie(
+        createPromiseCallback<undefined>(removeCookieCb).invoke(
+          store.removeCookie.bind(store),
           cookie.domain,
           cookie.path,
           cookie.key,
-          removeCookieCb,
         )
       })
     })
+    allCookies.invoke(store.getAllCookies.bind(store))
 
     return promiseCallback.promise
   }
