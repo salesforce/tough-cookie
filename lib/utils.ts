@@ -70,9 +70,9 @@ export interface PromiseCallback<T> {
   resolve: (value: T) => Promise<T>
   reject: (error: Error) => Promise<T>
   /**
-   * Calls `fn` with `args` followed by `callback`. If `fn` does not declare a callback parameter
-   * and returns a promise, the promise also settles `callback`, so stores that only implement the
-   * promise API work. Only the first completion counts.
+   * Calls `fn` with `args` followed by `callback`. A promise returned by `fn` also settles
+   * `callback`, so stores that only implement the promise API work, and an error thrown by `fn` is
+   * passed to `callback`. Only the first completion counts.
    */
   invoke: <A extends unknown[]>(
     fn: (...args: [...A, Callback<T> & ErrorCallback]) => unknown,
@@ -142,10 +142,14 @@ export function createPromiseCallback<T>(cb?: Callback<T>): PromiseCallback<T> {
       return promise
     },
     invoke: (fn, ...args): void => {
-      const returned = fn(...args, callback)
-      // A function that declares the callback parameter is trusted to call it. Its returned
-      // promise may settle before the callback (e.g. an `async` method using a callback API).
-      if (fn.length > args.length || !isThenable(returned)) return
+      let returned: unknown
+      try {
+        returned = fn(...args, callback)
+      } catch (error) {
+        callback(error instanceof Error ? error : new Error(String(error)))
+        return
+      }
+      if (!isThenable(returned)) return
       Promise.resolve(returned).then(
         (result) => {
           callback(null, result as T)

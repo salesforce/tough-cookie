@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-unused-vars */
 import { describe, expect, it } from 'vitest'
 import { Cookie } from '../cookie/cookie.js'
 import { CookieJar } from '../cookie/cookieJar.js'
@@ -65,60 +66,58 @@ class PromiseOnlyStore extends Store {
   }
 }
 
-/** A callback-style store whose methods return a promise that resolves before the callback. */
-function earlyResolvingCallbackStore(): Store {
-  const inner = new MemoryCookieStore()
-  const store = new Store()
-  store.synchronous = false
-  const later = (fn: () => void): void => {
-    setTimeout(fn, 1)
+/** Promise-only store whose methods still declare (and ignore) a trailing callback parameter. */
+class PromiseStoreWithCallbackParams extends Store {
+  private readonly inner = new MemoryCookieStore()
+
+  constructor() {
+    super()
+    this.synchronous = false
   }
-  Object.assign(store, {
-    findCookie: (
-      domain: Nullable<string>,
-      path: Nullable<string>,
-      key: Nullable<string>,
-      callback: Callback<Cookie | undefined>,
-    ) => {
-      later(() => {
-        inner.findCookie(domain, path, key, callback)
-      })
-      return Promise.resolve()
-    },
-    findCookies: (
-      domain: Nullable<string>,
-      path: Nullable<string>,
-      allowSpecialUseDomain: boolean,
-      callback: Callback<Cookie[]>,
-    ) => {
-      later(() => {
-        inner.findCookies(
-          domain as string,
-          path as string,
-          allowSpecialUseDomain,
-          callback,
-        )
-      })
-      return Promise.resolve()
-    },
-    putCookie: (cookie: Cookie, callback: ErrorCallback) => {
-      later(() => {
-        inner.putCookie(cookie, callback)
-      })
-      return Promise.resolve()
-    },
-    updateCookie: (
-      oldCookie: Cookie,
-      newCookie: Cookie,
-      callback: ErrorCallback,
-    ) => {
-      later(() => {
-        inner.updateCookie(oldCookie, newCookie, callback)
-      })
-      return Promise.resolve()
-    },
-  })
-  return store
+
+  override findCookie(
+    domain: Nullable<string>,
+    path: Nullable<string>,
+    key: Nullable<string>,
+    _callback?: Callback<Cookie | undefined>,
+  ): Promise<Cookie | undefined> {
+    return this.inner.findCookie(domain, path, key)
+  }
+
+  override findCookies(
+    domain: Nullable<string>,
+    path: Nullable<string>,
+    allowSpecialUseDomain = false,
+    _callback?: Callback<Cookie[]>,
+  ): Promise<Cookie[]> {
+    return this.inner.findCookies(
+      domain as string,
+      path as string,
+      allowSpecialUseDomain,
+    )
+  }
+
+  override putCookie(cookie: Cookie, _callback?: ErrorCallback): Promise<void> {
+    return this.inner.putCookie(cookie)
+  }
+
+  override updateCookie(
+    oldCookie: Cookie,
+    newCookie: Cookie,
+    _callback?: ErrorCallback,
+  ): Promise<void> {
+    return this.inner.updateCookie(oldCookie, newCookie)
+  }
+}
+
+/** Makes a synchronous store throw from putCookie and updateCookie. */
+function failWrites(store: MemoryCookieStore): void {
+  store.putCookie = (): Promise<void> => {
+    throw new Error('write failed')
+  }
+  store.updateCookie = (): Promise<void> => {
+    throw new Error('write failed')
+  }
 }
 
 async function withDeadline<T>(promise: Promise<T>): Promise<T> {
@@ -214,13 +213,42 @@ describe('CookieJar with promise-only stores', () => {
   })
 })
 
-describe('CookieJar with callback stores that return early promises', () => {
-  it('waits for the callback', async () => {
-    const jar = new CookieJar(earlyResolvingCallbackStore())
+describe('CookieJar with promise stores that declare a callback parameter', () => {
+  it('settles setCookie and getCookies', async () => {
+    const jar = new CookieJar(new PromiseStoreWithCallbackParams())
 
     await withDeadline(jar.setCookie('a=b', url))
+    await withDeadline(jar.setCookie('a=c', url))
     const cookies = await withDeadline(jar.getCookies(url))
 
-    expect(cookies.map((cookie) => cookie.cookieString())).toEqual(['a=b'])
+    expect(cookies.map((cookie) => cookie.cookieString())).toEqual(['a=c'])
+  })
+})
+
+describe('CookieJar with a store that throws while writing', () => {
+  it('rejects setCookie when putCookie or updateCookie throws', async () => {
+    const store = new MemoryCookieStore()
+    const jar = new CookieJar(store)
+    await withDeadline(jar.setCookie('a=b', url))
+    failWrites(store)
+
+    // updateCookie path (the cookie already exists)
+    await expect(withDeadline(jar.setCookie('a=c', url))).rejects.toThrow(
+      'write failed',
+    )
+    // putCookie path (new cookie)
+    await expect(withDeadline(jar.setCookie('x=y', url))).rejects.toThrow(
+      'write failed',
+    )
+  })
+
+  it('throws from setCookieSync when putCookie or updateCookie throws', () => {
+    const store = new MemoryCookieStore()
+    const jar = new CookieJar(store)
+    jar.setCookieSync('a=b', url)
+    failWrites(store)
+
+    expect(() => jar.setCookieSync('a=c', url)).toThrow('write failed')
+    expect(() => jar.setCookieSync('x=y', url)).toThrow('write failed')
   })
 })

@@ -66,19 +66,11 @@ describe('createPromiseCallback', () => {
     expect(results).toEqual(['first'])
   })
 
-  it('ignores the returned promise when the function declares the callback', async () => {
-    const results: unknown[] = []
-    const promiseCallback = createPromiseCallback<string>((err, result) => {
-      results.push(err ?? result)
+  it('passes an error thrown by the invoked function to the callback', async () => {
+    const promiseCallback = createPromiseCallback<string>()
+    promiseCallback.invoke(() => {
+      throw new Error('thrown')
     })
-    let complete: Callback<string> | undefined
-    promiseCallback.invoke((callback: Callback<string>) => {
-      complete = callback
-      return Promise.resolve('early')
-    })
-    await new Promise((resolve) => setTimeout(resolve, 0))
-    expect(results).toEqual([])
-    complete?.(null, 'callback')
-    expect(results).toEqual(['callback'])
+    await expect(promiseCallback.promise).rejects.toThrow('thrown')
   })
 })
