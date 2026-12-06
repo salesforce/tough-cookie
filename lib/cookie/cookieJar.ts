@@ -18,6 +18,7 @@ import {
   IP_V4_REGEX_OBJECT,
   IP_V6_REGEX_OBJECT,
   PrefixSecurityEnum,
+  type PrefixSecurityMode,
   SerializedCookieJar,
 } from './constants.js'
 import { defaultPath } from './defaultPath.js'
@@ -31,61 +32,6 @@ const defaultSetCookieOptions: SetCookieOptions = {
   sameSiteContext: undefined,
   ignoreError: false,
   http: true,
-}
-
-type StoreOperation = (...args: never[]) => unknown
-
-function asResultCallback(callback: ErrorCallback): Callback<undefined> {
-  function adapted(error: Error, result?: never): void
-  function adapted(error: null, result: undefined): void
-  function adapted(error: Error | null): void {
-    callback(error)
-  }
-  return adapted
-}
-
-function callStore<T>(
-  store: Store,
-  operation: StoreOperation,
-  args: unknown[],
-  callback: Callback<T>,
-): void {
-  let settled = false
-  function once(error: Error, result?: never): void
-  function once(error: null, result: T): void
-  function once(error: Error | null, result?: T): void {
-    if (settled) return
-    settled = true
-    if (error) callback(error)
-    else callback(null, result as T)
-  }
-
-  const returned = Reflect.apply(operation, store, [...args, once]) as unknown
-
-  if (
-    returned === null ||
-    (typeof returned !== 'object' && typeof returned !== 'function')
-  ) {
-    return
-  }
-
-  let then: unknown
-  try {
-    then = (returned as { then?: unknown }).then
-  } catch (error) {
-    once(error instanceof Error ? error : new Error(String(error)))
-    return
-  }
-  if (typeof then !== 'function') return
-
-  void Promise.resolve(returned as PromiseLike<T>).then(
-    (result) => {
-      once(null, result)
-    },
-    (error: unknown) => {
-      once(error instanceof Error ? error : new Error(String(error)))
-    },
-  )
 }
 
 /**
@@ -227,11 +173,11 @@ export interface CreateCookieJarOptions {
    */
   looseMode?: boolean | undefined
   /**
-   * Controls how cookie prefixes are handled. See {@link PrefixSecurityEnum}.
+   * Controls how cookie prefixes are handled. See {@link PrefixSecurityMode}.
    *
    * Defaults to `silent` if not specified.
    */
-  prefixSecurity?: 'strict' | 'silent' | 'unsafe-disabled' | undefined
+  prefixSecurity?: PrefixSecurityMode | undefined
   /**
    * Accepts {@link https://datatracker.ietf.org/doc/html/rfc6761 | special-use domains } such as `local`.
    * This is not in the standard, but is used sometimes on the web and is accepted by most browsers. It is
@@ -253,6 +199,24 @@ export interface CreateCookieJarOptions {
    *  algorithm is followed to determine if a URL is considered a secure context.
    */
   allowSecureOnLocal?: boolean | undefined
+  /**
+   * Flag to indicate if `Secure` cookies set from an unsecure origin should be rejected.
+   *
+   * If `true`, a cookie with the `Secure` attribute is only stored when it is set from a secure context
+   * (see {@link CreateCookieJarOptions.allowSecureOnLocal}). This applies to all `Secure` cookies, not just
+   * those with a `__Secure-` or `__Host-` prefix, and is independent of {@link CreateCookieJarOptions.prefixSecurity}.
+   *
+   * If `false`, `Secure` cookies are stored regardless of the origin they were set from.
+   *
+   * This only affects storage. On retrieval, `Secure` cookies are only returned for secure contexts
+   * regardless of this setting.
+   *
+   * Defaults to `true` if not specified.
+   *
+   * @remarks
+   * See {@link https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis-22#section-5.7-3.13.1 | RFC6265bis draft -22, Section 5.7 step 13}.
+   */
+  enforceSecureOriginOnStorage?: boolean | undefined
 }
 
 const SAME_SITE_CONTEXT_VAL_ERR =
@@ -357,11 +321,9 @@ function isHostPrefixConditionMet(cookie: Cookie): boolean {
   )
 }
 
-type PrefixSecurityValue =
-  (typeof PrefixSecurityEnum)[keyof typeof PrefixSecurityEnum]
 function getNormalizedPrefixSecurity(
   prefixSecurity: string,
-): PrefixSecurityValue {
+): PrefixSecurityMode {
   const normalizedPrefixSecurity = prefixSecurity.toLowerCase()
   /* The three supported options */
   switch (normalizedPrefixSecurity) {
@@ -386,6 +348,7 @@ export class CookieJar {
   private readonly enableLooseMode: boolean
   private readonly allowSpecialUseDomain: boolean
   private readonly allowSecureOnLocal: boolean
+  private readonly enforceSecureOriginOnStorage: boolean
 
   /**
    * The configured {@link Store} for the {@link CookieJar}.
@@ -393,8 +356,9 @@ export class CookieJar {
   readonly store: Store
 
   /**
-   * The configured {@link PrefixSecurityEnum} value for the {@link CookieJar}.
+   * The configured {@link PrefixSecurityMode} value for the {@link CookieJar}.
    */
+  // `string` instead of the union type for backwards compatibility (can be removed in a major)
   readonly prefixSecurity: string
 
   /**
@@ -418,6 +382,8 @@ export class CookieJar {
     this.enableLooseMode = options?.looseMode ?? false
     this.allowSpecialUseDomain = options?.allowSpecialUseDomain ?? true
     this.allowSecureOnLocal = options?.allowSecureOnLocal ?? true
+    this.enforceSecureOriginOnStorage =
+      options?.enforceSecureOriginOnStorage ?? true
     this.prefixSecurity = getNormalizedPrefixSecurity(
       options?.prefixSecurity ?? 'silent',
     )
@@ -425,18 +391,20 @@ export class CookieJar {
   }
 
   private callSync<T>(
-    fn: (this: CookieJar, callback: Callback<T>) => void,
-  ): T | undefined {
+    fn: (this: CookieJar, callback: Callback<T> & ErrorCallback) => void,
+  ): T {
     if (!this.store.synchronous) {
       throw new Error(
         'CookieJar store is not synchronous; use async API instead.',
       )
     }
     let syncErr: Error | null = null
-    let syncResult: T | undefined = undefined
+    let syncResult: T | undefined
+    let called = false
 
     try {
       fn.call(this, (error: Error | null, result?: T) => {
+        called = true
         syncErr = error
         syncResult = result
       })
@@ -445,8 +413,14 @@ export class CookieJar {
     }
 
     if (syncErr) throw syncErr
-
-    return syncResult
+    // false positive
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+    if (!called) {
+      throw new Error(
+        'Store is marked synchronous but did not invoke its callback synchronously',
+      )
+    }
+    return syncResult as T
   }
 
   /**
@@ -686,7 +660,27 @@ export class CookieJar {
       cookie.pathIsDefault = true
     }
 
-    // S5.3 step 8: NOOP; secure attribute
+    // RFC 6265bis-22 S5.7 (Storage Model), step 13:
+    // Provenance: https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis-22#section-5.7-3.13.1
+    // "If the request-uri does not denote a "secure" connection (as defined by
+    //  the user agent), and the cookie's secure-only-flag is true, then abort
+    //  these steps and ignore the cookie entirely."
+    // The RFC deliberately leaves "secure connection" for the user agent to define;
+    // tough-cookie uses the "potentially trustworthy" URL algorithm for that purpose
+    // (see secureContext.ts).
+    if (
+      this.enforceSecureOriginOnStorage &&
+      cookie.secure &&
+      !isPotentiallyTrustworthy(url, this.allowSecureOnLocal)
+    ) {
+      const err = new Error(
+        'Cookie is Secure but this is not a secure connection',
+      )
+      return options?.ignoreError
+        ? promiseCallback.resolve(undefined)
+        : promiseCallback.reject(err)
+    }
+
     // S5.3 step 9: NOOP; httpOnly attribute
 
     // S5.3 step 10
@@ -802,33 +796,18 @@ export class CookieJar {
           // preserve tie-breaker
           cookie.lastAccessed = now
           // Step 11.4 (delete cookie) is implied by just setting the new one:
-          callStore<undefined>(
-            store,
-            store.updateCookie.bind(store),
-            [oldCookie, cookie],
-            asResultCallback(next),
-          ) // step 12
+          store.updateCookie(oldCookie, cookie, next) // step 12
         }
       } else {
         if (cookie instanceof Cookie) {
           cookie.creation = cookie.lastAccessed = now
-          callStore<undefined>(
-            store,
-            store.putCookie.bind(store),
-            [cookie],
-            asResultCallback(next),
-          ) // step 12
+          store.putCookie(cookie, next) // step 12
         }
       }
     }
 
     // TODO: Refactor to avoid using a callback
-    callStore<Cookie | undefined>(
-      store,
-      store.findCookie.bind(store),
-      [cookie.domain, cookie.path, cookie.key],
-      withCookie,
-    )
+    store.findCookie(cookie.domain, cookie.path, cookie.key, withCookie)
     return promiseCallback.promise
   }
 
@@ -1037,22 +1016,17 @@ export class CookieJar {
       // non-RFC: allow retention of expired cookies by choice
       const expiryTime = c.expiryTime()
       if (expireCheck && expiryTime != undefined && expiryTime <= now) {
-        callStore<undefined>(
-          store,
-          store.removeCookie.bind(store),
-          [c.domain, c.path, c.key],
-          asResultCallback(() => {}),
-        ) // result ignored
+        store.removeCookie(c.domain, c.path, c.key, () => {}) // result ignored
         return false
       }
 
       return true
     }
 
-    callStore<Cookie[]>(
-      store,
-      store.findCookies.bind(store),
-      [host, allPaths ? null : path, this.allowSpecialUseDomain],
+    store.findCookies(
+      host,
+      allPaths ? null : path,
+      this.allowSpecialUseDomain,
       (err, cookies): void => {
         if (err) {
           cb(err)
@@ -1100,7 +1074,7 @@ export class CookieJar {
    * @param options - Configuration settings to use when retrieving the cookies.
    */
   getCookiesSync(url: string | URL, options?: GetCookiesOptions): Cookie[] {
-    return this.callSync(this.getCookies.bind(this, url, options)) ?? []
+    return this.callSync(this.getCookies.bind(this, url, options))
   }
 
   /**
@@ -1324,6 +1298,7 @@ export class CookieJar {
       rejectPublicSuffixes: this.rejectPublicSuffixes,
       enableLooseMode: this.enableLooseMode,
       allowSpecialUseDomain: this.allowSpecialUseDomain,
+      enforceSecureOriginOnStorage: this.enforceSecureOriginOnStorage,
       prefixSecurity: getNormalizedPrefixSecurity(this.prefixSecurity),
 
       // this gets filled from getAllCookies:
@@ -1338,34 +1313,29 @@ export class CookieJar {
       )
     }
 
-    callStore<Cookie[]>(
-      this.store,
-      this.store.getAllCookies.bind(this.store),
-      [],
-      (err, cookies) => {
-        if (err) {
-          promiseCallback.callback(err)
-          return
-        }
+    this.store.getAllCookies((err, cookies) => {
+      if (err) {
+        promiseCallback.callback(err)
+        return
+      }
 
-        if (cookies == null) {
-          promiseCallback.callback(null, serialized)
-          return
-        }
-
-        serialized.cookies = cookies.map((cookie) => {
-          // convert to serialized 'raw' cookies
-          const serializedCookie = cookie.toJSON()
-
-          // Remove the index so new ones get assigned during deserialization
-          delete serializedCookie.creationIndex
-
-          return serializedCookie
-        })
-
+      if (cookies == null) {
         promiseCallback.callback(null, serialized)
-      },
-    )
+        return
+      }
+
+      serialized.cookies = cookies.map((cookie) => {
+        // convert to serialized 'raw' cookies
+        const serializedCookie = cookie.toJSON()
+
+        // Remove the index so new ones get assigned during deserialization
+        delete serializedCookie.creationIndex
+
+        return serializedCookie
+      })
+
+      promiseCallback.callback(null, serialized)
+    })
 
     return promiseCallback.promise
   }
@@ -1375,7 +1345,7 @@ export class CookieJar {
    *
    * <strong>Note</strong>: Only works if the configured Store is also synchronous.
    */
-  serializeSync(): SerializedCookieJar | undefined {
+  serializeSync(): SerializedCookieJar {
     return this.callSync((callback) => {
       this.serialize(callback)
     })
@@ -1385,7 +1355,7 @@ export class CookieJar {
    * Alias of {@link CookieJar.serializeSync}. Allows the cookie to be serialized
    * with `JSON.stringify(cookieJar)`.
    */
-  toJSON(): SerializedCookieJar | undefined {
+  toJSON(): SerializedCookieJar {
     return this.serializeSync()
   }
 
@@ -1393,7 +1363,7 @@ export class CookieJar {
    * Use the class method CookieJar.deserialize instead of calling this directly
    * @internal
    */
-  _importCookies(serialized: unknown, callback: Callback<CookieJar>): void {
+  async _importCookies(serialized: unknown): Promise<void> {
     let cookies: unknown[] | undefined = undefined
 
     if (
@@ -1406,54 +1376,47 @@ export class CookieJar {
     }
 
     if (!cookies) {
-      callback(new Error('serialized jar has no cookies array'), undefined)
-      return
+      throw new Error('serialized jar has no cookies array')
     }
 
-    cookies = cookies.slice() // do not modify the original
-
-    const putNext: ErrorCallback = (err) => {
-      if (err) {
-        callback(err, undefined)
-        return
-      }
-
-      if (Array.isArray(cookies)) {
-        if (!cookies.length) {
-          callback(err, this)
-          return
-        }
-
-        let cookie
-        try {
-          cookie = Cookie.fromJSON(cookies.shift())
-        } catch (e) {
-          callback(e instanceof Error ? e : new Error(), undefined)
-          return
-        }
-
-        if (cookie === undefined) {
-          putNext(null) // skip this cookie
-          return
-        }
-
-        callStore<undefined>(
-          this.store,
-          this.store.putCookie.bind(this.store),
-          [cookie],
-          asResultCallback(putNext),
-        )
+    for (const json of cookies) {
+      const cookie = Cookie.fromJSON(json)
+      if (cookie) {
+        const promiseCallback = createPromiseCallback<never>()
+        this.store.putCookie(cookie, promiseCallback.callback)
+        await promiseCallback.promise
       }
     }
-
-    putNext(null)
   }
 
   /**
+   *
    * @internal
    */
   _importCookiesSync(serialized: unknown): void {
-    this.callSync(this._importCookies.bind(this, serialized))
+    let cookies: unknown[] | undefined = undefined
+
+    if (
+      serialized &&
+      typeof serialized === 'object' &&
+      inOperator('cookies', serialized) &&
+      Array.isArray(serialized.cookies)
+    ) {
+      cookies = serialized.cookies
+    }
+
+    if (!cookies) {
+      throw new Error('serialized jar has no cookies array')
+    }
+
+    for (const json of cookies) {
+      const cookie = Cookie.fromJSON(json)
+      if (cookie) {
+        this.callSync<undefined>((callback) => {
+          this.store.putCookie(cookie, callback)
+        })
+      }
+    }
   }
 
   /**
@@ -1523,15 +1486,11 @@ export class CookieJar {
 
   /**
    * @internal
+   * @deprecated no longer used; implementation moved fully into `cloneSync`
    */
-  _cloneSync(newStore?: Store): CookieJar | undefined {
-    const cloneFn =
-      newStore && typeof newStore !== 'function'
-        ? this.clone.bind(this, newStore)
-        : this.clone.bind(this)
-    return this.callSync((callback) => {
-      cloneFn(callback)
-    })
+  _cloneSync(newStore?: Store): CookieJar {
+    const serialized = this.serializeSync()
+    return CookieJar.deserializeSync(serialized, newStore)
   }
 
   /**
@@ -1549,16 +1508,17 @@ export class CookieJar {
    *
    * @param newStore - The target {@link Store} to clone cookies into.
    */
-  cloneSync(newStore?: Store): CookieJar | undefined {
-    if (!newStore) {
-      return this._cloneSync()
-    }
-    if (!newStore.synchronous) {
+  cloneSync(newStore?: Store): CookieJar {
+    if (newStore && !newStore.synchronous) {
       throw new Error(
         'CookieJar clone destination store is not synchronous; use async API instead.',
       )
     }
-    return this._cloneSync(newStore)
+
+    const serialized = this.serializeSync()
+    return newStore
+      ? CookieJar.deserializeSync(serialized, newStore)
+      : CookieJar.deserializeSync(serialized)
   }
 
   /**
@@ -1607,61 +1567,52 @@ export class CookieJar {
       typeof store.removeAllCookies === 'function' &&
       store.removeAllCookies !== Store.prototype.removeAllCookies
     ) {
-      // `Callback<undefined>` and `ErrorCallback` are *technically* incompatible, but for the
-      // standard implementation `cb = (err, result) => {}`, they're essentially the same.
-      callStore<undefined>(store, store.removeAllCookies.bind(store), [], cb)
+      store.removeAllCookies(cb)
       return promiseCallback.promise
     }
 
-    callStore<Cookie[]>(
-      store,
-      store.getAllCookies.bind(store),
-      [],
-      (err, cookies): void => {
-        if (err) {
-          cb(err)
+    store.getAllCookies((err, cookies): void => {
+      if (err) {
+        cb(err)
+        return
+      }
+
+      if (!cookies) {
+        cookies = []
+      }
+
+      if (cookies.length === 0) {
+        cb(null, undefined)
+        return
+      }
+
+      let completedCount = 0
+      const removeErrors: Error[] = []
+
+      // TODO: Refactor to avoid using callback
+      const removeCookieCb: ErrorCallback = function removeCookieCb(removeErr) {
+        if (removeErr) {
+          removeErrors.push(removeErr)
+        }
+
+        completedCount++
+
+        if (completedCount === cookies.length) {
+          if (removeErrors[0]) cb(removeErrors[0])
+          else cb(null, undefined)
           return
         }
+      }
 
-        if (!cookies) {
-          cookies = []
-        }
-
-        if (cookies.length === 0) {
-          cb(null, undefined)
-          return
-        }
-
-        let completedCount = 0
-        const removeErrors: Error[] = []
-
-        // TODO: Refactor to avoid using callback
-        const removeCookieCb: ErrorCallback = function removeCookieCb(
-          removeErr,
-        ) {
-          if (removeErr) {
-            removeErrors.push(removeErr)
-          }
-
-          completedCount++
-
-          if (completedCount === cookies.length) {
-            if (removeErrors[0]) cb(removeErrors[0])
-            else cb(null, undefined)
-            return
-          }
-        }
-
-        cookies.forEach((cookie) => {
-          callStore<undefined>(
-            store,
-            store.removeCookie.bind(store),
-            [cookie.domain, cookie.path, cookie.key],
-            asResultCallback(removeCookieCb),
-          )
-        })
-      },
-    )
+      cookies.forEach((cookie) => {
+        store.removeCookie(
+          cookie.domain,
+          cookie.path,
+          cookie.key,
+          removeCookieCb,
+        )
+      })
+    })
 
     return promiseCallback.promise
   }
@@ -1683,9 +1634,7 @@ export class CookieJar {
    */
   removeAllCookiesSync(): void {
     this.callSync<undefined>((callback) => {
-      // `Callback<undefined>` and `ErrorCallback` are *technically* incompatible, but for the
-      // standard implementation `cb = (err, result) => {}`, they're essentially the same.
-      this.removeAllCookies(callback as ErrorCallback)
+      this.removeAllCookies(callback)
     })
   }
 
@@ -1749,6 +1698,10 @@ export class CookieJar {
     strOrObj: string | object,
     store?: Store | Callback<CookieJar>,
     callback?: Callback<CookieJar>,
+    // we technically always return a promise, but it should be ignored if a callback is provided
+    // `void` isn't supposed to be used in unions, so instead we use `unknown`.
+    // This signature is separate from the implementation so that the end user sees `unknown`,
+    // while the implementation can return `Promise<CookieJar>` and be type checked correctly.
   ): unknown
   /**
    * @internal No doc because this is the overload implementation
@@ -1757,7 +1710,7 @@ export class CookieJar {
     strOrObj: string | object,
     store?: Store | Callback<CookieJar>,
     callback?: Callback<CookieJar>,
-  ): unknown {
+  ): Promise<CookieJar> {
     if (typeof store === 'function') {
       callback = store
       store = undefined
@@ -1798,18 +1751,22 @@ export class CookieJar {
       rejectPublicSuffixes: readSerializedBoolean('rejectPublicSuffixes'),
       looseMode: readSerializedBoolean('enableLooseMode'),
       allowSpecialUseDomain: readSerializedBoolean('allowSpecialUseDomain'),
+      enforceSecureOriginOnStorage: readSerializedBoolean(
+        'enforceSecureOriginOnStorage',
+      ),
       prefixSecurity: getNormalizedPrefixSecurity(
         readSerializedString('prefixSecurity') ?? 'silent',
       ),
     })
 
-    jar._importCookies(serialized, (err) => {
-      if (err) {
-        promiseCallback.callback(err)
-        return
-      }
-      promiseCallback.callback(null, jar)
-    })
+    jar._importCookies(serialized).then(
+      () => {
+        promiseCallback.callback(null, jar)
+      },
+      (err: unknown) => {
+        promiseCallback.callback(err as Error)
+      },
+    )
 
     return promiseCallback.promise
   }
@@ -1858,6 +1815,9 @@ export class CookieJar {
       rejectPublicSuffixes: readSerializedBoolean('rejectPublicSuffixes'),
       looseMode: readSerializedBoolean('enableLooseMode'),
       allowSpecialUseDomain: readSerializedBoolean('allowSpecialUseDomain'),
+      enforceSecureOriginOnStorage: readSerializedBoolean(
+        'enforceSecureOriginOnStorage',
+      ),
       prefixSecurity: getNormalizedPrefixSecurity(
         readSerializedString('prefixSecurity') ?? 'silent',
       ),

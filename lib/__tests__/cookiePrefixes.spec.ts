@@ -1,5 +1,8 @@
-import { beforeEach, describe, expect, it } from 'vitest'
-import { PrefixSecurityEnum } from '../cookie/constants.js'
+import { beforeEach, describe, expect, expectTypeOf, it } from 'vitest'
+import {
+  PrefixSecurityEnum,
+  type PrefixSecurityMode,
+} from '../cookie/constants.js'
 import { CookieJar } from '../cookie/cookieJar.js'
 
 let cookieJar: CookieJar
@@ -41,6 +44,18 @@ describe('When `prefixSecurity` is enabled for `CookieJar`', () => {
             value: '12345',
           }),
         ])
+      })
+
+      it('should reject a valid __Secure- cookie set over an insecure origin', async () => {
+        await expect(
+          cookieJar.setCookie(
+            '__Secure-SID=12345; Secure; Domain=example.com',
+            insecureUrl,
+            {},
+          ),
+        ).rejects.toThrow(
+          'Cookie is Secure but this is not a secure connection',
+        )
       })
     })
 
@@ -91,6 +106,18 @@ describe('When `prefixSecurity` is enabled for `CookieJar`', () => {
           }),
         ])
       })
+
+      it('should reject a valid __Host- cookie set over an insecure origin', async () => {
+        await expect(
+          cookieJar.setCookie(
+            '__Host-SID=12345; Secure; Path=/',
+            insecureUrl,
+            {},
+          ),
+        ).rejects.toThrow(
+          'Cookie is Secure but this is not a secure connection',
+        )
+      })
     })
   })
 
@@ -127,6 +154,18 @@ describe('When `prefixSecurity` is enabled for `CookieJar`', () => {
           ),
         ).rejects.toThrow(
           'Cookie has __Secure prefix but Secure attribute is not set',
+        )
+      })
+
+      it('should reject a valid __Secure- cookie set over an insecure origin', async () => {
+        await expect(
+          cookieJar.setCookie(
+            '__Secure-SID=12345; Secure; Domain=example.com',
+            insecureUrl,
+            {},
+          ),
+        ).rejects.toThrow(
+          'Cookie is Secure but this is not a secure connection',
         )
       })
     })
@@ -181,6 +220,28 @@ describe('When `prefixSecurity` is enabled for `CookieJar`', () => {
           }),
         ])
       })
+
+      it('should reject a valid __Host- cookie set over an insecure origin', async () => {
+        await expect(
+          cookieJar.setCookie(
+            '__Host-SID=12345; Secure; Path=/',
+            insecureUrl,
+            {},
+          ),
+        ).rejects.toThrow(
+          'Cookie is Secure but this is not a secure connection',
+        )
+      })
+    })
+
+    describe('non-prefixed Secure cookie', () => {
+      it('should reject a plain Secure cookie set over an insecure origin', async () => {
+        await expect(
+          cookieJar.setCookie('SID=12345; Secure', insecureUrl, {}),
+        ).rejects.toThrow(
+          'Cookie is Secure but this is not a secure connection',
+        )
+      })
     })
   })
 
@@ -224,6 +285,101 @@ describe('When `prefixSecurity` is enabled for `CookieJar`', () => {
           }),
         ])
       })
+    })
+
+    describe('non-prefixed Secure cookie', () => {
+      it('still rejects a Secure cookie set over an insecure origin', async () => {
+        // unsafe-disabled bypasses the prefix-attribute checks only; the
+        // origin check runs before the prefixSecurity block and is gated
+        // solely on `ignoreError`, so it still applies here.
+        await expect(
+          cookieJar.setCookie('SID=12345; Secure', insecureUrl, {}),
+        ).rejects.toThrow(
+          'Cookie is Secure but this is not a secure connection',
+        )
+      })
+    })
+  })
+
+  describe('prefixed cookie over http://localhost', () => {
+    const localhostUrl = 'http://localhost/'
+
+    it('is stored when allowSecureOnLocal is true (default)', async () => {
+      const jar = new CookieJar(null, {
+        prefixSecurity: 'strict',
+        allowSecureOnLocal: true,
+      })
+      await jar.setCookie('__Secure-SID=12345; Secure', localhostUrl, {})
+      const cookies = await jar.getCookies(localhostUrl)
+      expect(cookies).toEqual([
+        expect.objectContaining({ key: '__Secure-SID', value: '12345' }),
+      ])
+    })
+
+    it('is rejected when allowSecureOnLocal is false', async () => {
+      const jar = new CookieJar(null, {
+        prefixSecurity: 'strict',
+        allowSecureOnLocal: false,
+      })
+      await expect(
+        jar.setCookie('__Secure-SID=12345; Secure', localhostUrl, {}),
+      ).rejects.toThrow('Cookie is Secure but this is not a secure connection')
+    })
+
+    it('rejects a __Host- cookie when allowSecureOnLocal is false', async () => {
+      const jar = new CookieJar(null, {
+        prefixSecurity: 'strict',
+        allowSecureOnLocal: false,
+      })
+      await expect(
+        jar.setCookie('__Host-SID=12345; Secure; Path=/', localhostUrl, {}),
+      ).rejects.toThrow('Cookie is Secure but this is not a secure connection')
+    })
+
+    it('is silenced by ignoreError, not by silent mode', async () => {
+      const jar = new CookieJar(null, {
+        prefixSecurity: 'silent',
+        allowSecureOnLocal: false,
+      })
+      // The S5.7 step-13 origin check gates on ignoreError, not prefixSecurity mode.
+      await jar.setCookie('__Secure-SID=12345; Secure', localhostUrl, {
+        ignoreError: true,
+      })
+      const cookies = await jar.getCookies(localhostUrl)
+      expect(cookies).toEqual([])
+    })
+  })
+
+  describe('PrefixSecurityMode type and configuration', () => {
+    it('types CookieJar.prefixSecurity as PrefixSecurityMode', () => {
+      const jar = new CookieJar()
+      expect(jar.prefixSecurity).toBe('silent')
+      expectTypeOf(jar.prefixSecurity).toEqualTypeOf<string>()
+      expectTypeOf<PrefixSecurityMode>().toEqualTypeOf<
+        'silent' | 'strict' | 'unsafe-disabled'
+      >()
+    })
+
+    it('defaults to silent mode when option is omitted', () => {
+      const jar = new CookieJar()
+      expect(jar.prefixSecurity).toBe('silent')
+    })
+
+    it('normalizes valid PrefixSecurityMode options case-insensitively', () => {
+      const strictJar = new CookieJar(null, { prefixSecurity: 'strict' })
+      expect(strictJar.prefixSecurity).toBe('strict')
+
+      const disabledJar = new CookieJar(null, {
+        prefixSecurity: 'unsafe-disabled',
+      })
+      expect(disabledJar.prefixSecurity).toBe('unsafe-disabled')
+    })
+
+    it('falls back to silent mode for unrecognized string values', () => {
+      const jar = new CookieJar(null, {
+        prefixSecurity: 'unknown-mode' as PrefixSecurityMode,
+      })
+      expect(jar.prefixSecurity).toBe('silent')
     })
   })
 })
