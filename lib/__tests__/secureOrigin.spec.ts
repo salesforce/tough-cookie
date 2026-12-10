@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { Cookie } from '../cookie/cookie.js'
 import { CookieJar } from '../cookie/cookieJar.js'
+import { isPotentiallyTrustworthy } from '../cookie/secureContext.js'
 
 // Provenance: https://datatracker.ietf.org/doc/html/draft-ietf-httpbis-rfc6265bis-22#section-5.7-3.13.1
 describe('Secure-cookie setting origin', () => {
@@ -182,5 +183,26 @@ describe('Secure-cookie setting origin', () => {
     expect(await jar.getCookies('wss://example.com/')).toEqual([])
     await jar.setCookie('SID=12345; Secure', 'https://example.com/')
     expect(await jar.getCookieString('wss://example.com/')).toBe('SID=12345')
+  })
+})
+
+describe('isPotentiallyTrustworthy trailing-dot handling', () => {
+  it.each([
+    'http://localhost./',
+    'http://sub.localhost../',
+    'http://127.0.0.1./',
+  ])('treats %s as trustworthy', (url) => {
+    expect(isPotentiallyTrustworthy(url)).toBe(true)
+  })
+
+  it('runs in linear time on a long run of dots in the hostname', () => {
+    const time = (url: string): number => {
+      const start = performance.now()
+      isPotentiallyTrustworthy(url)
+      return performance.now() - start
+    }
+    const dots = time(`http://a${'.'.repeat(100_000)}b/`)
+    const control = time(`http://a${'a'.repeat(100_000)}b/`)
+    expect(dots / control).toBeLessThan(20) // if broken this ratio is in the thousands
   })
 })
