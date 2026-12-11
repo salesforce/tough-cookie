@@ -2,4 +2,4 @@
  * The version of `tough-cookie`
  * @public
  */
-export const version = '6.1.0'
+export const version = '6.1.1'

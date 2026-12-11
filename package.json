@@ -75,7 +75,7 @@
     "RFC6265",
     "RFC2965"
   ],
-  "version": "6.1.0",
+  "version": "6.1.1",
   "homepage": "https://github.com/salesforce/tough-cookie",
   "repository": {
     "type": "git",
