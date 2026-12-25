@@ -48,7 +48,10 @@ const COOKIE_OCTETS = /^[\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]+$/
 
 // RFC6265 S4.1.1 defines path value as 'any CHAR except CTLs or ";"'
 // Note ';' is \x3B
-const PATH_VALUE = /[\x20-\x3A\x3C-\x7E]+/
+const PATH_VALUE = /^[\x20-\x3A\x3C-\x7E]+$/
+
+// RFC6265bis S4.1.1 defines samesite-value as one of these, in any case
+const SAME_SITE_VALUE = /^(?:strict|lax|none)$/i
 
 const CONTROL_CHARS = /[\x00-\x1F]/
 
@@ -664,6 +667,12 @@ export class Cookie {
    * Checks that the cookie name is a non-empty token as defined in RFC 6265 Section 4.1.1.
    * Nameless cookies (including those parsed in loose mode or created with `new Cookie({ value })`)
    * and names containing characters outside the token grammar (such as `a b`) return `false`.
+   * Checks that the path only contains characters allowed by RFC 6265 Section 4.1.1 and that `SameSite`, if set,
+   * is `Strict`, `Lax` or `None` (case-insensitive).
+   * Paths containing `;`, control characters or non-ASCII characters (such as `/café`) return `false`.
+   * This includes default paths taken from the request URL, because {@link CookieJar} percent-decodes that URL: a cookie
+   * set by `https://example.com/caf%C3%A9/x` with no `Path` attribute is stored with the path `/café`.
+   * A `Path` attribute that is itself percent-encoded (such as `/caf%C3%A9`) is valid.
    * Parsing and storage remain permissive; this check only applies to explicit validation.
    *
    * @beta
@@ -690,6 +699,9 @@ export class Cookie {
       return false // "Max-Age=" non-zero-digit *DIGIT
     }
     if (this.path != null && !PATH_VALUE.test(this.path)) {
+      return false
+    }
+    if (this.sameSite && !SAME_SITE_VALUE.test(this.sameSite)) {
       return false
     }
 
