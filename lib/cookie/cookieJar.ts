@@ -695,7 +695,7 @@ export class CookieJar {
 
     // 6252bis-02 S5.4 Step 13 & 14:
     if (
-      cookie.sameSite !== 'none' &&
+      cookie.sameSite?.toLowerCase() !== 'none' &&
       cookie.sameSite !== undefined &&
       sameSiteContext
     ) {
@@ -1000,10 +1000,11 @@ export class CookieJar {
 
       // RFC6265bis-02 S5.3.7
       if (sameSiteLevel) {
+        const sameSite = c.sameSite?.toLowerCase()
         let cookieLevel: number
-        if (c.sameSite === 'lax') {
+        if (sameSite === 'lax') {
           cookieLevel = Cookie.sameSiteLevel.lax
-        } else if (c.sameSite === 'strict') {
+        } else if (sameSite === 'strict') {
           cookieLevel = Cookie.sameSiteLevel.strict
         } else {
           cookieLevel = Cookie.sameSiteLevel.none
