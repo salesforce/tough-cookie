@@ -29,7 +29,7 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-import { assert, describe, expect, it } from 'vitest'
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest'
 import url from 'url'
 import parserData from './data/parser.js'
 import bsdExampleDates from './data/dates/bsd-examples.js'
@@ -39,6 +39,15 @@ import { parseDate } from '../cookie/parseDate.js'
 
 describe('IETF http state tests', () => {
   describe('Set/get cookie tests', () => {
+    beforeEach(() => {
+      vi.useFakeTimers()
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'))
+    })
+
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
     it.each(parserData)(`$test`, (testCase) => {
       const jar = new CookieJar()
       const expected = testCase.sent
